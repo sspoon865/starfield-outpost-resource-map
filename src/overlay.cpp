@@ -75,19 +75,41 @@ namespace rs
 		// Capture once, so hot reload drains the same direct queue that submitted ImGui frames.
 		std::atomic<ID3D12CommandQueue*> g_queue{ nullptr };
 		// Scene-rendering direct queue when distinct from g_queue (e.g. FSR 3 presents on a separate high-priority queue).
-		// DepthTick submits here when set (else g_queue); WaitIdle drains both and reset/stop release both.
+		// All mutations of g_depthQueue / g_activeDev / g_needDepthQueue are serialized by g_depthQueueMu so stale HookExec
+		// threads cannot publish an old-device queue or roll back a newer capture; HookExec fast-paths on g_needDepthQueue.
+		std::mutex                       g_depthQueueMu;
 		std::atomic<ID3D12CommandQueue*> g_depthQueue{ nullptr };
-		std::atomic<ID3D12Device*>       g_activeDev{ nullptr };   // non-owning device identity published by InitImGui
-		std::atomic<UINT64>              g_queueEpoch{ 0 };
+		ID3D12Device*                    g_activeDev = nullptr;    // non-owning device identity, guarded by g_depthQueueMu
+		std::atomic<bool>                g_needDepthQueue{ false };
 
-		bool QueueMatchesDevice(ID3D12CommandQueue* q, ID3D12Device* dev)
+		ID3D12CommandQueue* CopyDepthQueueRef()
 		{
-			if (!q || !dev) return false;
+			std::lock_guard lk(g_depthQueueMu);
+			ID3D12CommandQueue* const dq = g_depthQueue.load(std::memory_order_relaxed);
+			if (dq) dq->AddRef();
+			return dq;
+		}
+
+		void TryCaptureDepthQueue(ID3D12CommandQueue* q)
+		{
+			const D3D12_COMMAND_QUEUE_DESC d = q->GetDesc();
+			if (d.Type != D3D12_COMMAND_LIST_TYPE_DIRECT || d.Priority != D3D12_COMMAND_QUEUE_PRIORITY_NORMAL) return;
 			ID3D12Device* qDev = nullptr;
-			if (FAILED(q->GetDevice(IID_PPV_ARGS(&qDev))) || !qDev) return false;
-			const bool same = (qDev == dev);   // pointer identity compare only; never dereferences `dev`
+			if (FAILED(q->GetDevice(IID_PPV_ARGS(&qDev))) || !qDev) return;
+			bool captured = false;
+			{
+				std::lock_guard lk(g_depthQueueMu);
+				ID3D12CommandQueue* const pq = g_queue.load(std::memory_order_acquire);
+				if (g_needDepthQueue.load(std::memory_order_relaxed) && !g_depthQueue.load(std::memory_order_relaxed)
+					&& g_activeDev && qDev == g_activeDev && pq && q != pq) {
+					q->AddRef();
+					g_depthQueue.store(q, std::memory_order_release);
+					g_needDepthQueue.store(false, std::memory_order_release);
+					captured = true;
+				}
+			}
 			qDev->Release();
-			return same;
+			if (captured) Log("overlay: captured scene direct queue %p for depth capture", static_cast<void*>(q));
 		}
 
 		// Non-owning (swapchain -> creation direct queue) map. Live swapchains own a reference to their creation queue,
@@ -289,9 +311,11 @@ namespace rs
 		{
 			ID3D12CommandQueue* const q = g_queue.load(std::memory_order_acquire);
 			if (!WaitQueueIdle(q)) return false;
-			ID3D12CommandQueue* const dq = g_depthQueue.load(std::memory_order_acquire);
-			if (dq && dq != q && !WaitQueueIdle(dq)) return false;
-			return true;
+			ID3D12CommandQueue* const dq = CopyDepthQueueRef();
+			if (!dq) return true;
+			const bool ok = (dq == q) || WaitQueueIdle(dq);
+			dq->Release();
+			return ok;
 		}
 
 		bool CreateFrames(IDXGISwapChain3* sc, UINT count)
@@ -364,8 +388,11 @@ namespace rs
 			ii.SrvDescriptorFreeFn = SrvFree;
 			if (!ImGui_ImplDX12_Init(&ii)) { sc3->Release(); ImGui_ImplWin32_Shutdown(); ImGui::DestroyContext(); CleanupInit(); return false; }
 			sc3->Release();
-			g_queueEpoch.fetch_add(1, std::memory_order_acq_rel);
-			g_activeDev.store(g_dev, std::memory_order_release);
+			{
+				std::lock_guard lk(g_depthQueueMu);
+				g_activeDev = g_dev;
+				g_needDepthQueue.store(true, std::memory_order_release);
+			}
 			Log("overlay: ImGui initialised (%u buffers, fmt %d)", n, int(g_fmt));
 			return true;
 		}
@@ -1485,8 +1512,9 @@ namespace rs
 			const float W = io.DisplaySize.x, H = io.DisplaySize.y;
 			if (!(W >= 1 && H >= 1)) return;
 
-			ID3D12CommandQueue* const depthQueue = g_depthQueue.load(std::memory_order_acquire);
+			ID3D12CommandQueue* const depthQueue = CopyDepthQueueRef();
 			DepthTick(g_dev, depthQueue ? depthQueue : g_queue.load(std::memory_order_acquire), cam, W, H);
+			if (depthQueue) depthQueue->Release();
 			float pp[3]{};
 			const bool playerOK = GetPlayerPos(pp);
 			static int lastPlayerOK = -1;
@@ -1630,8 +1658,11 @@ namespace rs
 		{
 			Log("overlay: device or swapchain replaced (swapchain %p -> %p, device removed: %d), releasing the old GPU objects and starting over", static_cast<void*>(g_initSc), static_cast<void*>(sc), static_cast<int>(removed));
 			InvalidateTerrain();
-			g_activeDev.store(nullptr, std::memory_order_release);
-			g_queueEpoch.fetch_add(1, std::memory_order_acq_rel);
+			{
+				std::lock_guard lk(g_depthQueueMu);
+				g_activeDev = nullptr;
+				g_needDepthQueue.store(false, std::memory_order_release);
+			}
 			if (!removed && !WaitIdle()) Log("overlay: old queue completion unconfirmed, releasing anyway");   // the game stopped using it: nothing new is being recorded
 			ImGui_ImplDX12_Shutdown();
 			ImGui_ImplWin32_Shutdown();
@@ -1655,7 +1686,12 @@ namespace rs
 			g_init = false;
 			g_failed = false;
 			if (auto* queue = g_queue.exchange(nullptr)) queue->Release();
-			if (auto* depthQueue = g_depthQueue.exchange(nullptr)) depthQueue->Release();
+			ID3D12CommandQueue* depthQueue = nullptr;
+			{
+				std::lock_guard lk(g_depthQueueMu);
+				depthQueue = g_depthQueue.exchange(nullptr, std::memory_order_acq_rel);
+			}
+			if (depthQueue) depthQueue->Release();
 		}
 
 		HRESULT STDMETHODCALLTYPE HookPresentImpl(IDXGISwapChain* sc, UINT sync, UINT flags)
@@ -1750,26 +1786,8 @@ namespace rs
 				q->AddRef();
 				if (g_queue.compare_exchange_strong(expected, q)) Log("overlay: captured direct queue %p", (void*)q);
 				else q->Release();
-			} else if (pq && q != pq && !g_depthQueue.load(std::memory_order_relaxed)) {
-				const UINT64 epoch = g_queueEpoch.load(std::memory_order_acquire);
-				ID3D12Device* const dev = g_activeDev.load(std::memory_order_acquire);
-				if (dev) {
-					const D3D12_COMMAND_QUEUE_DESC d = q->GetDesc();
-					if (d.Type == D3D12_COMMAND_LIST_TYPE_DIRECT && d.Priority == D3D12_COMMAND_QUEUE_PRIORITY_NORMAL && QueueMatchesDevice(q, dev)) {
-						ID3D12CommandQueue* expected = nullptr;
-						q->AddRef();
-						if (g_depthQueue.compare_exchange_strong(expected, q, std::memory_order_acq_rel)) {
-							if (g_queueEpoch.load(std::memory_order_acquire) != epoch) {
-								ID3D12CommandQueue* stale = q;
-								if (g_depthQueue.compare_exchange_strong(stale, nullptr, std::memory_order_acq_rel)) stale->Release();
-							} else {
-								Log("overlay: captured scene direct queue %p for depth capture", static_cast<void*>(q));
-							}
-						} else {
-							q->Release();
-						}
-					}
-				}
+			} else if (pq && q != pq && g_needDepthQueue.load(std::memory_order_acquire)) {
+				TryCaptureDepthQueue(q);
 			}
 			if (!terrainPending.load()) { oExec(q, n, l); return; }
 			TerrainSubmissions submitted{};
@@ -1849,8 +1867,11 @@ namespace rs
 		g_inputStop = true;
 		if (g_inputThread) { if (g_inputThread->joinable()) g_inputThread->join(); delete g_inputThread; g_inputThread = nullptr; }
 		PadStop();   // after the input thread, which polls the pad
-		g_activeDev.store(nullptr, std::memory_order_release);
-		g_queueEpoch.fetch_add(1, std::memory_order_acq_rel);
+		{
+			std::lock_guard lk(g_depthQueueMu);
+			g_activeDev = nullptr;
+			g_needDepthQueue.store(false, std::memory_order_release);
+		}
 		if (g_init) {
 			// Drain the GPU before releasing anything else: when that cannot be confirmed we return false with every GPU resource still alive.
 			// The depth copy uses this same queue. A new, confirmed signal covers even a copy whose own Signal failed after submission.
@@ -1873,7 +1894,12 @@ namespace rs
 		CleanupInit();   // frames, command list, fence, heaps, device reference, cached swapchain interface
 		g_init = false;
 		if (auto* queue = g_queue.exchange(nullptr)) queue->Release();
-		if (auto* depthQueue = g_depthQueue.exchange(nullptr)) depthQueue->Release();
+		ID3D12CommandQueue* depthQueue = nullptr;
+		{
+			std::lock_guard lk(g_depthQueueMu);
+			depthQueue = g_depthQueue.exchange(nullptr, std::memory_order_acq_rel);
+		}
+		if (depthQueue) depthQueue->Release();
 		{
 			std::lock_guard lk(g_scQueueMu);
 			for (auto& e : g_scQueues) e = {};
