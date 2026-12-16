@@ -150,7 +150,9 @@ namespace rs
 			{
 				std::lock_guard lk(g_depthQueueMu);
 				ID3D12CommandQueue* const pq = g_queue.load(std::memory_order_acquire);
-				if (g_needDepthQueue.load(std::memory_order_relaxed) && !g_depthQueue.load(std::memory_order_relaxed) && g_activeDev && pq && q != pq) {
+				// A reset or re-arm since the inspection began makes it stale (the queue may be gone, or no longer the scene queue): publish nothing, the next call looks again.
+				if (generation == g_captureGeneration.load(std::memory_order_relaxed)
+					&& g_needDepthQueue.load(std::memory_order_relaxed) && !g_depthQueue.load(std::memory_order_relaxed) && g_activeDev && pq && q != pq) {
 					if (qDev == g_activeDev) {
 						q->AddRef();
 						g_depthQueue.store(q, std::memory_order_release);
