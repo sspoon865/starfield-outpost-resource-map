@@ -112,9 +112,9 @@ namespace rs
 			if (captured) Log("overlay: captured scene direct queue %p for depth capture", static_cast<void*>(q));
 		}
 
-		// Non-owning (swapchain -> creation direct queue) map. Live swapchains own a reference to their creation queue,
+		// Non-owning (swapchain -> creation direct queue, depth serial) map. Live swapchains own a reference to their creation queue,
 		// so looking up `sc` while it is inside Present is valid without extending queue lifetimes across device resets.
-		struct ScQueueEntry { IDXGISwapChain* sc; ID3D12CommandQueue* queue; };
+		struct ScQueueEntry { IDXGISwapChain* sc; ID3D12CommandQueue* queue; UINT64 depthSerial; };
 		ScQueueEntry g_scQueues[16]{};
 		unsigned     g_scQueueNext = 0;
 		std::mutex   g_scQueueMu;
@@ -129,19 +129,20 @@ namespace rs
 				q->Release();
 			}
 			if (!qPtr) return;
+			const UINT64 depthSerial = DepthCurrentSerial();
 			{
 				std::lock_guard lk(g_scQueueMu);
 				bool updated = false;
 				for (auto& e : g_scQueues) {
-					if (e.sc == sc) { e.queue = qPtr; updated = true; break; }
+					if (e.sc == sc) { e.queue = qPtr; e.depthSerial = depthSerial; updated = true; break; }
 				}
 				if (!updated) {
-					g_scQueues[g_scQueueNext % 16] = { sc, qPtr };
+					g_scQueues[g_scQueueNext % 16] = { sc, qPtr, depthSerial };
 					++g_scQueueNext;
 				}
 			}
-			RS_VERBOSE_LOG("overlay: swapchain %p created on direct queue %p (%u buffers, %ux%u, fmt %d)",
-				static_cast<void*>(sc), static_cast<void*>(qPtr), buffers, w, h, static_cast<int>(fmt));
+			RS_VERBOSE_LOG("overlay: swapchain %p created on direct queue %p (%u buffers, %ux%u, fmt %d, depthSerial %llu)",
+				static_cast<void*>(sc), static_cast<void*>(qPtr), buffers, w, h, static_cast<int>(fmt), static_cast<unsigned long long>(depthSerial));
 		}
 
 		ID3D12CommandQueue* LookupSwapChainQueue(IDXGISwapChain* sc)
@@ -151,6 +152,15 @@ namespace rs
 				if (e.sc == sc) return e.queue;
 			}
 			return nullptr;
+		}
+
+		bool LookupSwapChainDepthSerial(IDXGISwapChain* sc, UINT64& outSerial)
+		{
+			std::lock_guard lk(g_scQueueMu);
+			for (const auto& e : g_scQueues) {
+				if (e.sc == sc) { outSerial = e.depthSerial; return true; }
+			}
+			return false;
 		}
 
 		struct Frame
@@ -1679,9 +1689,14 @@ namespace rs
 				}
 			}
 			DepthClose();
-			// On a same-device swapchain replacement (e.g. FSR 3), ResizeBuffers already ran DepthBeginResize() before the new depth textures were created;
-			// calling it again on the first Present would retire those freshly created textures.
-			if (!sameDevice) DepthBeginResize();
+			UINT64 scDepthSerial = 0;
+			if (sameDevice && LookupSwapChainDepthSerial(sc, scDepthSerial)) {
+				// Retire depth textures created before the replacement swapchain (covering swaps without ResizeBuffers)
+				// while preserving new depth textures already created after it.
+				DepthRetireBefore(scDepthSerial + 1);
+			} else {
+				DepthBeginResize();
+			}
 			CleanupInit();   // frames, command list, fence, heaps, device reference, cached swapchain interface
 			g_init = false;
 			g_failed = false;
