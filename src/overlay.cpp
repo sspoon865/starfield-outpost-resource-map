@@ -86,6 +86,7 @@ namespace rs
 		// destroyed queue's address can be reused. Racy reads and writes are benign: the worst case is one repeated inspection.
 		std::atomic<ID3D12CommandQueue*> g_rejectedQueues[8]{};
 		std::atomic<unsigned>            g_rejectedNext{ 0 };
+		std::atomic<unsigned>            g_captureGeneration{ 0 };   // bumped (under g_depthQueueMu) by every arm/disarm; read without the lock
 
 		bool IsRejectedQueue(ID3D12CommandQueue* q)
 		{
@@ -93,8 +94,12 @@ namespace rs
 			return false;
 		}
 
-		void RejectQueue(ID3D12CommandQueue* q)
+		// Remember that `q` is not the scene queue, unless capture was armed or disarmed since `generation` was read (the inspection that led here
+		// then belongs to an earlier device: the queue may be gone and its address reused by the valid scene queue, which must not be blacklisted).
+		void RejectQueue(ID3D12CommandQueue* q, unsigned generation)
 		{
+			std::lock_guard lk(g_depthQueueMu);
+			if (generation != g_captureGeneration.load(std::memory_order_relaxed)) return;
 			g_rejectedQueues[g_rejectedNext.fetch_add(1, std::memory_order_relaxed) % 8].store(q, std::memory_order_relaxed);
 		}
 
@@ -103,6 +108,7 @@ namespace rs
 		{
 			std::lock_guard lk(g_depthQueueMu);
 			for (auto& r : g_rejectedQueues) r.store(nullptr, std::memory_order_relaxed);
+			g_captureGeneration.fetch_add(1, std::memory_order_release);
 			g_activeDev = dev;
 			g_needDepthQueue.store(dev != nullptr, std::memory_order_release);
 		}
@@ -134,9 +140,10 @@ namespace rs
 		// of that kind (for example a streaming queue) would be taken for it; nothing here confirms that it really submits the scene.
 		void TryCaptureDepthQueue(ID3D12CommandQueue* q)
 		{
+			const unsigned generation = g_captureGeneration.load(std::memory_order_acquire);   // before inspecting the queue: see RejectQueue
 			if (IsRejectedQueue(q)) return;
 			const D3D12_COMMAND_QUEUE_DESC d = q->GetDesc();
-			if (d.Type != D3D12_COMMAND_LIST_TYPE_DIRECT || d.Priority != D3D12_COMMAND_QUEUE_PRIORITY_NORMAL) { RejectQueue(q); return; }
+			if (d.Type != D3D12_COMMAND_LIST_TYPE_DIRECT || d.Priority != D3D12_COMMAND_QUEUE_PRIORITY_NORMAL) { RejectQueue(q, generation); return; }
 			ID3D12Device* qDev = nullptr;
 			if (FAILED(q->GetDevice(IID_PPV_ARGS(&qDev))) || !qDev) return;
 			bool captured = false, wrongDevice = false;
@@ -155,7 +162,7 @@ namespace rs
 				}
 			}
 			qDev->Release();
-			if (wrongDevice) RejectQueue(q);
+			if (wrongDevice) RejectQueue(q, generation);
 			if (captured) Log("overlay: captured scene direct queue %p for depth capture", static_cast<void*>(q));
 		}
 
@@ -1568,8 +1575,16 @@ namespace rs
 			const float W = io.DisplaySize.x, H = io.DisplaySize.y;
 			if (!(W >= 1 && H >= 1)) return;
 
+			// Depth copies run on the queue that renders the scene. With a separate scene queue that is g_depthQueue. Without one, the presentation queue
+			// does it only when it is a normal-priority queue (the single-queue case); a high-priority presentation queue (FSR 3 frame generation) means the
+			// scene is rendered elsewhere, so DepthTick waits (it returns on a null queue) until HookExec has captured that queue.
 			ID3D12CommandQueue* const depthQueue = CopyDepthQueueRef();
-			DepthTick(g_dev, depthQueue ? depthQueue : g_queue.load(std::memory_order_acquire), cam, W, H);
+			ID3D12CommandQueue* submitQueue = depthQueue;
+			if (!submitQueue) {
+				ID3D12CommandQueue* const presentQueue = g_queue.load(std::memory_order_acquire);
+				if (presentQueue && presentQueue->GetDesc().Priority == D3D12_COMMAND_QUEUE_PRIORITY_NORMAL) submitQueue = presentQueue;
+			}
+			DepthTick(g_dev, submitQueue, cam, W, H);
 			if (depthQueue) depthQueue->Release();
 			float pp[3]{};
 			const bool playerOK = GetPlayerPos(pp);
