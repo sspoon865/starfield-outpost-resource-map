@@ -56,6 +56,8 @@ namespace rs
 		using PresentFn = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain*, UINT, UINT);
 		using ExecFn = void(STDMETHODCALLTYPE*)(ID3D12CommandQueue*, UINT, ID3D12CommandList* const*);
 		using ResizeFn = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain*, UINT, UINT, UINT, DXGI_FORMAT, UINT);
+		using CreateScFn = HRESULT(STDMETHODCALLTYPE*)(IDXGIFactory*, IUnknown*, DXGI_SWAP_CHAIN_DESC*, IDXGISwapChain**);
+		using CreateScHwndFn = HRESULT(STDMETHODCALLTYPE*)(IDXGIFactory2*, IUnknown*, HWND, const DXGI_SWAP_CHAIN_DESC1*, const DXGI_SWAP_CHAIN_FULLSCREEN_DESC*, IDXGIOutput*, IDXGISwapChain1**);
 
 		const char* ResolutionProbeLabel(UINT w, UINT h)
 		{
@@ -64,12 +66,55 @@ namespace rs
 			return "nonstandard output";
 		}
 
-		PresentFn oPresent = nullptr;
-		ExecFn    oExec = nullptr;
-		ResizeFn  oResize = nullptr;
+		PresentFn      oPresent = nullptr;
+		ExecFn         oExec = nullptr;
+		ResizeFn       oResize = nullptr;
+		CreateScFn     oCreateSc = nullptr;
+		CreateScHwndFn oCreateScHwnd = nullptr;
 
 		// Capture once, so hot reload drains the same direct queue that submitted depth copies.
 		std::atomic<ID3D12CommandQueue*> g_queue{ nullptr };
+
+		// Non-owning (swapchain -> creation direct queue) map. Live swapchains own a reference to their creation queue,
+		// so looking up `sc` while it is inside Present is valid without extending queue lifetimes across device resets.
+		struct ScQueueEntry { IDXGISwapChain* sc; ID3D12CommandQueue* queue; };
+		ScQueueEntry g_scQueues[16]{};
+		unsigned     g_scQueueNext = 0;
+		std::mutex   g_scQueueMu;
+
+		void RecordSwapChainQueue(IDXGISwapChain* sc, IUnknown* pDevice, UINT buffers, UINT w, UINT h, DXGI_FORMAT fmt)
+		{
+			if (!sc || !pDevice) return;
+			ID3D12CommandQueue* qPtr = nullptr;
+			ID3D12CommandQueue* q = nullptr;
+			if (SUCCEEDED(pDevice->QueryInterface(IID_PPV_ARGS(&q))) && q) {
+				if (q->GetDesc().Type == D3D12_COMMAND_LIST_TYPE_DIRECT) qPtr = q;
+				q->Release();
+			}
+			if (!qPtr) return;
+			{
+				std::lock_guard lk(g_scQueueMu);
+				bool updated = false;
+				for (auto& e : g_scQueues) {
+					if (e.sc == sc) { e.queue = qPtr; updated = true; break; }
+				}
+				if (!updated) {
+					g_scQueues[g_scQueueNext % 16] = { sc, qPtr };
+					++g_scQueueNext;
+				}
+			}
+			RS_VERBOSE_LOG("overlay: swapchain %p created on direct queue %p (%u buffers, %ux%u, fmt %d)",
+				static_cast<void*>(sc), static_cast<void*>(qPtr), buffers, w, h, static_cast<int>(fmt));
+		}
+
+		ID3D12CommandQueue* LookupSwapChainQueue(IDXGISwapChain* sc)
+		{
+			std::lock_guard lk(g_scQueueMu);
+			for (const auto& e : g_scQueues) {
+				if (e.sc == sc) return e.queue;
+			}
+			return nullptr;
+		}
 
 		struct Frame
 		{
@@ -1582,6 +1627,16 @@ namespace rs
 				if (sc != g_initSc || removed) ResetForNewDevice(sc, removed);
 			}
 			if (g_failed) SetViewsActive(false, false);   // overlay unusable: do no background work either
+			if (!g_failed && !g_init) {
+				// Bind ImGui and depth capture to the exact direct queue that owns this swapchain (e.g. FSR 3 creates its own high-priority queue).
+				if (ID3D12CommandQueue* scQueue = LookupSwapChainQueue(sc)) {
+					if (g_queue.load() != scQueue) {
+						scQueue->AddRef();
+						if (auto* old = g_queue.exchange(scQueue)) old->Release();
+						Log("overlay: using swapchain direct queue %p (swapchain %p)", static_cast<void*>(scQueue), static_cast<void*>(sc));
+					}
+				}
+			}
 			if (!g_failed && g_queue) {
 				if (!g_init) {
 					g_init = InitImGui(sc);
@@ -1694,6 +1749,30 @@ namespace rs
 			return hr;
 		}
 
+		HRESULT STDMETHODCALLTYPE HookCreateSc(IDXGIFactory* fac, IUnknown* pDevice, DXGI_SWAP_CHAIN_DESC* desc, IDXGISwapChain** ppSc)
+		{
+			InFlight inflight;
+			if (g_stopping) return oCreateSc(fac, pDevice, desc, ppSc);
+			const HRESULT hr = oCreateSc(fac, pDevice, desc, ppSc);
+			if (SUCCEEDED(hr) && ppSc && *ppSc && desc) {
+				RecordSwapChainQueue(*ppSc, pDevice, desc->BufferCount,
+					desc->BufferDesc.Width, desc->BufferDesc.Height, desc->BufferDesc.Format);
+			}
+			return hr;
+		}
+
+		HRESULT STDMETHODCALLTYPE HookCreateScHwnd(IDXGIFactory2* fac, IUnknown* pDevice, HWND hwnd, const DXGI_SWAP_CHAIN_DESC1* desc, const DXGI_SWAP_CHAIN_FULLSCREEN_DESC* fsDesc, IDXGIOutput* restrict, IDXGISwapChain1** ppSc)
+		{
+			InFlight inflight;
+			if (g_stopping) return oCreateScHwnd(fac, pDevice, hwnd, desc, fsDesc, restrict, ppSc);
+			const HRESULT hr = oCreateScHwnd(fac, pDevice, hwnd, desc, fsDesc, restrict, ppSc);
+			if (SUCCEEDED(hr) && ppSc && *ppSc && desc) {
+				RecordSwapChainQueue(static_cast<IDXGISwapChain*>(*ppSc), pDevice, desc->BufferCount,
+					desc->Width, desc->Height, desc->Format);
+			}
+			return hr;
+		}
+
 		LRESULT CALLBACK DummyProc(HWND h, UINT m, WPARAM w, LPARAM l) { return DefWindowProcW(h, m, w, l); }
 	}
 
@@ -1731,6 +1810,11 @@ namespace rs
 		CleanupInit();   // frames, command list, fence, heaps, device reference, cached swapchain interface
 		g_init = false;
 		if (auto* queue = g_queue.exchange(nullptr)) queue->Release();
+		{
+			std::lock_guard lk(g_scQueueMu);
+			for (auto& e : g_scQueues) e = {};
+			g_scQueueNext = 0;
+		}
 		return true;
 	}
 
@@ -1750,7 +1834,7 @@ namespace rs
 		bool ok = false;
 		// Every hook this function creates, so a failure part-way can take back exactly those (MinHook itself stays initialised:
 		// other modules share it, and the caller owns its lifetime).
-		void* created[4]{};
+		void* created[6]{};
 		int createdCount = 0;
 		auto createHook = [&](void* target, void* detour, void** original) {
 			if (MH_CreateHook(target, detour, original) != MH_OK) return false;
@@ -1775,15 +1859,20 @@ namespace rs
 
 			void** scvt = *reinterpret_cast<void***>(sc1);
 			void** qvt = *reinterpret_cast<void***>(q);
+			void** facvt = *reinterpret_cast<void***>(fac);
 			void* presentAddr = scvt[8];
 			void* resizeAddr = scvt[13];
 			void* execAddr = qvt[10];
+			void* createScAddr = facvt[10];
+			void* createScHwndAddr = facvt[15];
 
 			const MH_STATUS init = MH_Initialize();
 			if (init != MH_OK && init != MH_ERROR_ALREADY_INITIALIZED) break;
 			if (!createHook(presentAddr, reinterpret_cast<void*>(&HookPresent), reinterpret_cast<void**>(&oPresent))) break;
 			if (!createHook(resizeAddr, reinterpret_cast<void*>(&HookResize), reinterpret_cast<void**>(&oResize))) break;
 			if (!createHook(execAddr, reinterpret_cast<void*>(&HookExec), reinterpret_cast<void**>(&oExec))) break;
+			if (!createHook(createScAddr, reinterpret_cast<void*>(&HookCreateSc), reinterpret_cast<void**>(&oCreateSc))) { oCreateSc = nullptr; Log("overlay: CreateSwapChain hook unavailable"); }
+			if (!createHook(createScHwndAddr, reinterpret_cast<void*>(&HookCreateScHwnd), reinterpret_cast<void**>(&oCreateScHwnd))) { oCreateScHwnd = nullptr; Log("overlay: CreateSwapChainForHwnd hook unavailable"); }
 			{
 				auto pass = reinterpret_cast<void*>(addr::Resolve(addr::ScaleformComposite));
 				findPassResource = reinterpret_cast<FindPassResourceFn>(addr::Resolve(addr::FindPassResource));
@@ -1814,7 +1903,7 @@ namespace rs
 			}
 			if (quiet) {
 				for (int i = 0; i < createdCount; ++i) MH_RemoveHook(created[i]);
-				oPresent = nullptr; oResize = nullptr; oExec = nullptr; originalComposite = nullptr;
+				oPresent = nullptr; oResize = nullptr; oExec = nullptr; oCreateSc = nullptr; oCreateScHwnd = nullptr; originalComposite = nullptr;
 			} else {
 				Log("overlay: hook cleanup incomplete: a detour is still running, so the disabled hooks and their trampolines are kept");
 			}
